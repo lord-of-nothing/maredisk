@@ -9,9 +9,10 @@
 #define DEV_NAME        "maredisk" 
 #define SECTOR_SIZE_BYTES     512
 
-#define SECTOR_COUNT    65534
 #define MINOR_COUNT     16
 
+static size_t disk_size_mb = 256;
+module_param(disk_size_mb, ulong, 0444);
 
 static int major;
 
@@ -24,12 +25,63 @@ struct maredisk_dev {
 
 static struct maredisk_dev *device;
 
+static int maredisk_open(struct gendisk* disk, blk_mode_t mode) {
+    struct maredisk_dev *dev = disk->private_data;
+    if (!dev) {
+        return -ENXIO;
+    }
+
+    pr_debug("maredisk: open\n");
+    return 0;
+}
+
+static void maredisk_release(struct gendisk* disk) {
+    struct maredisk_dev *dev = disk->private_data;
+    if (dev) {
+        pr_debug("maredisk: release\n");
+    }
+}
+
 static blk_status_t maredisk_request(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd) {
+    struct request *rq = bd->rq;
+    struct req_iterator iter;
+    struct bio_vec bvec;
+    struct maredisk_dev *dev = hctx->queue->queuedata;
+    loff_t offset = blk_rq_pos(rq) << SECTOR_SHIFT;
+
+    blk_mq_start_request(rq);
+    if (req_op(rq) != REQ_OP_READ && req_op(rq) != REQ_OP_WRITE) {
+        blk_mq_end_request(rq, BLK_STS_NOTSUPP);
+        return BLK_STS_OK;
+    }
+
+    if (offset + blk_rq_bytes(rq) > dev->size) {
+        blk_mq_end_request(rq, BLK_STS_IOERR);
+        return BLK_STS_OK;
+    }
+    
+    rq_for_each_bvec(bvec, rq, iter) {
+        void *kpage = kmap_local_page(bvec.bv_page);
+        void *kbuff = kpage + bvec.bv_offset;
+        void *disk_ptr = dev->data + offset;
+
+        if (rq_data_dir(rq) == WRITE) {
+            memcpy(disk_ptr, kbuff, bvec.bv_len);
+        } else {
+            memcpy(kbuff, disk_ptr, bvec.bv_len);
+        }
+
+        kunmap_local(kpage);
+        offset += bvec.bv_len;
+    }
+    blk_mq_end_request(rq, BLK_STS_OK);
     return BLK_STS_OK;
 }
 
 static const struct block_device_operations maredisk_fops = {
-    .owner = THIS_MODULE
+    .owner = THIS_MODULE,
+    .open = maredisk_open,
+    .release = maredisk_release,
 };
 
 static const struct blk_mq_ops maredisk_mq_ops = {
@@ -37,107 +89,105 @@ static const struct blk_mq_ops maredisk_mq_ops = {
 };
 
 static int __init maredisk_init(void) {
-    int status = register_blkdev(0, DEV_NAME);
-    if (status < 0) {
-        printk(KERN_ERR "unable to register maredisk\n");
-        return -EBUSY;
+    int err = register_blkdev(0, DEV_NAME);
+    if (err < 0) {
+        pr_err("maredisk: unable to register\n");
+        return err;
     }
-    major = status;
-    printk("maredisk registered with major %d\n", major);
+    major = err;
+    pr_info("maredisk registered with major %d\n", major);
+
 
     device = kzalloc(sizeof(struct maredisk_dev), GFP_KERNEL);
     if (!device) {
-        printk(KERN_ERR "maredisk: device allocation failure\n");
-        unregister_blkdev(major, DEV_NAME);
-        return -ENOMEM;
+        pr_err("maredisk: device allocation failure\n");
+        err = -ENOMEM;
+        goto unregisterDevice;
     }
+    pr_info("maredisk device alloc success\n");
 
-    memset(device, 0, sizeof(struct maredisk_dev));
-    device->size = SECTOR_COUNT * SECTOR_SIZE_BYTES;
-    device->data = kvmalloc(device->size, GFP_KERNEL);
+    size_t sector_count = disk_size_mb * 1024 * 1024 / SECTOR_SIZE_BYTES;
+    device->size = sector_count * SECTOR_SIZE_BYTES;
+    device->data = kvzalloc(device->size, GFP_KERNEL);
     if (!device->data) {
-        printk (KERN_ERR "maredisk: data allocation failure\n");
-        kvfree(device);
-        unregister_blkdev(major, DEV_NAME);
-        return -ENOMEM;
+        pr_err("maredisk: data allocation failure\n");
+        err = -ENOMEM;
+        goto freeDevice;
     }
-    printk("maredisk alloc success\n");
+    pr_info("maredisk alloc success\n");
 
 
     device->tag_set.ops = &maredisk_mq_ops;
-    device->tag_set.nr_hw_queues = 1;
+    device->tag_set.nr_hw_queues = num_online_cpus();
     device->tag_set.queue_depth = 128;
     device->tag_set.numa_node = NUMA_NO_NODE;
     device->tag_set.cmd_size = 0;
     device->tag_set.driver_data = NULL;
-    int err = blk_mq_alloc_tag_set(&device->tag_set);
+    err = blk_mq_alloc_tag_set(&device->tag_set);
     if (err) {
-        printk(KERN_ERR "maredisk: queue init failure\n");
-        kvfree(device);
-        unregister_blkdev(major, DEV_NAME);
-        return err;
+        pr_err( "maredisk: queue init failure\n");
+        goto freeData;
     }
-    printk("maredisk queue success\n");
+    pr_info("maredisk queue success\n");
+
 
     struct queue_limits lim = {};
-    device->gd = blk_mq_alloc_disk(&device->tag_set, &lim, NULL);
+    lim.physical_block_size = SECTOR_SIZE_BYTES;
+    lim.logical_block_size = SECTOR_SIZE_BYTES;
+    device->gd = blk_mq_alloc_disk(&device->tag_set, &lim, device);
     if (IS_ERR(device->gd)) {
-        printk(KERN_ERR "maredisk: gendisk init failure\n");
-        blk_mq_free_tag_set(&device->tag_set);
-        kvfree(device);
-        unregister_blkdev(major, DEV_NAME);
-        return PTR_ERR(device->gd);
+        pr_err("maredisk: gendisk init failure\n");
+        err = PTR_ERR(device->gd);
+        goto freeTagSet;
     }
-    printk("maredisk gendisk success\n");
+    pr_info("maredisk gendisk success\n");
 
     device->gd->major = major;
     device->gd->first_minor = 0;
-    device->gd->minors = 1;
+    device->gd->minors = MINOR_COUNT;
     device->gd->fops = &maredisk_fops;
     device->gd->private_data = device;
-    snprintf(device->gd->disk_name, 32, "maredisk");
-
-    device->gd->flags |= GENHD_FL_NO_PART;
-
-    printk("before add\n");
-
-    set_capacity(device->gd, SECTOR_COUNT);
+    snprintf(device->gd->disk_name, 32, DEV_NAME);
+    set_capacity(device->gd, sector_count);
     err = add_disk(device->gd);
     if (err) {
-        printk(KERN_ERR "maredisk: failed to add disk\n");
-        put_disk(device->gd);
-        blk_mq_free_tag_set(&device->tag_set);
-        kvfree(device);
-        unregister_blkdev(major, DEV_NAME);
-        return err;
+        pr_err("maredisk: failed to add disk\n");
+        goto putDisk;
     }
 
-    printk("maredisk init success\n");
+    pr_info("maredisk init success\n");
     return 0;
+
+putDisk:
+    put_disk(device->gd);
+freeTagSet:
+    blk_mq_free_tag_set(&device->tag_set);
+freeData:
+    kvfree(device->data);
+freeDevice:
+    kvfree(device);
+unregisterDevice:
+    unregister_blkdev(major, DEV_NAME);
+    return err;
+
 }
 
 static void __exit maredisk_exit(void) {
-    if (device->gd) {
-        del_gendisk(device->gd);
-        put_disk(device->gd);
-        printk("maredisk removed gendisk\n");
-    }
+    del_gendisk(device->gd);
+    put_disk(device->gd);
+    pr_info("maredisk removed gendisk\n");
 
     blk_mq_free_tag_set(&device->tag_set);
-    printk("maredisk removed tagset\n");
+    pr_info("maredisk removed tagset\n");
 
     unregister_blkdev(major, DEV_NAME);
-    printk("maredisk unregistered\n");
-    if (device->data) {
-        kvfree(device->data);
-        printk("maredisk free space\n");
-    }
+    pr_info("maredisk unregistered\n");
+ 
+    kvfree(device->data);
+    pr_info("maredisk free space\n");
 
-    if (device) {
-        kvfree(device);
-        printk("maredisk free device\n");
-    }
-
+    kvfree(device);
+    pr_info("maredisk free device\n");
 }
 
 module_init(maredisk_init);

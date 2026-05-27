@@ -1,7 +1,7 @@
 #KERNELDIR ?= /lib/modules/$(shell uname -r)/build
 KERNELDIR = $(HOME)/Documents/HSSE/blockstory/root/lib/modules/7.0.10/build
 
-obj-m += ramdisky.o
+obj-m += maredisk.o
 
 PWD = $(shell pwd)
 
