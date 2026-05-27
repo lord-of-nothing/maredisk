@@ -7,7 +7,7 @@
 #include <linux/blk-mq.h>
 
 #define DEV_NAME        "maredisk" 
-#define SECTOR_SIZE_BYTES     512
+#define SECTOR_SIZE_BYTES     512 // упаси нас господи от других размеров сектора
 
 #define MINOR_COUNT     16
 
@@ -21,11 +21,13 @@ struct maredisk_dev {
     u8 *data;
     struct gendisk *gd;
     struct blk_mq_tag_set tag_set;
+    //spinlock_t lock;
 };
 
 static struct maredisk_dev *device;
 
 static int maredisk_open(struct gendisk* disk, blk_mode_t mode) {
+    /* ничего не делает */
     struct maredisk_dev *dev = disk->private_data;
     if (!dev) {
         return -ENXIO;
@@ -36,6 +38,7 @@ static int maredisk_open(struct gendisk* disk, blk_mode_t mode) {
 }
 
 static void maredisk_release(struct gendisk* disk) {
+    /* ещё более ничего не делает, literally me весь семестр */
     struct maredisk_dev *dev = disk->private_data;
     if (dev) {
         pr_debug("maredisk: release\n");
@@ -60,16 +63,19 @@ static blk_status_t maredisk_request(struct blk_mq_hw_ctx *hctx, const struct bl
         return BLK_STS_OK;
     }
     
+    unsigned long flags;
     rq_for_each_bvec(bvec, rq, iter) {
         void *kpage = kmap_local_page(bvec.bv_page);
         void *kbuff = kpage + bvec.bv_offset;
         void *disk_ptr = dev->data + offset;
-
+        
+        //spin_lock_irqsave(&dev->lock, flags);
         if (rq_data_dir(rq) == WRITE) {
             memcpy(disk_ptr, kbuff, bvec.bv_len);
         } else {
             memcpy(kbuff, disk_ptr, bvec.bv_len);
         }
+        //spin_unlock_irqrestore(&dev->lock, flags);
 
         kunmap_local(kpage);
         offset += bvec.bv_len;
@@ -118,7 +124,8 @@ static int __init maredisk_init(void) {
 
 
     device->tag_set.ops = &maredisk_mq_ops;
-    device->tag_set.nr_hw_queues = num_online_cpus();
+    //device->tag_set.nr_hw_queues = num_online_cpus();
+    device->tag_set.nr_hw_queues = 1; // :=)
     device->tag_set.queue_depth = 128;
     device->tag_set.numa_node = NUMA_NO_NODE;
     device->tag_set.cmd_size = 0;
@@ -142,6 +149,7 @@ static int __init maredisk_init(void) {
     }
     pr_info("maredisk gendisk success\n");
 
+    // spin_lock_init(&device->lock);
     device->gd->major = major;
     device->gd->first_minor = 0;
     device->gd->minors = MINOR_COUNT;

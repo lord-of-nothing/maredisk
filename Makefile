@@ -1,5 +1,5 @@
-#KERNELDIR ?= /lib/modules/$(shell uname -r)/build
-KERNELDIR = $(HOME)/Documents/HSSE/blockstory/root/lib/modules/7.0.10/build
+KERNELDIR ?= /lib/modules/$(shell uname -r)/build
+#KERNELDIR = $(HOME)/Documents/HSSE/blockstory/root/lib/modules/7.0.10/build
 
 obj-m += maredisk.o
 
